@@ -4,8 +4,8 @@ from paths import WORK
 
 OUT = str(WORK / "patched" / "libbrust-staging.zip")
 entries = [
-    (os.path.join(WORK, r"rust\brust-native\target\aarch64-linux-android\release\libbrust.so"), "lib/arm64-v8a/libbrust.so"),
-    (os.path.join(WORK, r"rust\brust-native\target\armv7-linux-androideabi\release\libbrust.so"), "lib/armeabi-v7a/libbrust.so"),
+    (str(WORK / "rust" / "brust-native" / "target" / "aarch64-linux-android" / "release" / "libbrust.so"), "lib/arm64-v8a/libbrust.so"),
+    (str(WORK / "rust" / "brust-native" / "target" / "armv7-linux-androideabi" / "release" / "libbrust.so"), "lib/armeabi-v7a/libbrust.so"),
 ]
 for src, arc in entries:
     assert os.path.exists(src), f"missing built lib: {src} (run cargo build first)"
