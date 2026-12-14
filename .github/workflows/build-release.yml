@@ -1,0 +1,334 @@
+name: Build & Release BRust Edition
+
+# ============================================================
+# BRust Edition (REA) - build universal APK (arm64-v8a + armeabi-v7a)
+# + library Rust (libbrust.so kedua ABI) -> auto tag -> GitHub Release.
+#
+# Cara memicu release:
+#   1. Manual: Actions -> "Build & Release BRust Edition" -> Run workflow
+#      (isi version/tag bila mau tentukan sendiri, atau kosongkan = auto).
+#   2. Push tag manual:  git tag v26.70-brust.X && git push origin <tag>
+#   3. Push ke main dengan pesan commit mengandung "[release]".
+#
+# Secret yang wajib diset (Settings -> Secrets and variables -> Actions):
+#   ANDROID_KEYSTORE_BASE64   keystore signing (base64), JANGAN commit file-nya
+#   ANDROID_KEYSTORE_PASSWORD password keystore
+#   ANDROID_KEY_PASSWORD      password key (opsional; kosong = pakai password keystore)
+#   ANDROID_KEY_ALIAS         alias key (opsional; default "brust")
+#
+# APK game sumber (arm64 + armeabi-v7a, build 1.26.70.3) TIDAK disimpan di repo.
+# Pilih salah satu saat dispatch:
+#   a) isi input arm64_apk_url / armeabi_v7a_url, atau
+#   b) file ada di folder source/ (mis. via Git LFS di repo privat), atau
+#   c) ada GitHub Release bernama "source-apks" berisi kedua APK.
+# ============================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Tag release (kosong = auto v26.70-brust.N)"
+        required: false
+        type: string
+        default: ""
+      arm64_apk_url:
+        description: "URL APK arm64 (kosong = source/ atau release source-apks)"
+        required: false
+        type: string
+        default: ""
+      armeabi_v7a_url:
+        description: "URL APK armeabi-v7a (kosong = source/ atau release source-apks)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Tandai sebagai prerelease"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    # push ke branch hanya jalan bila pesan commit mengandung [release]
+    if: >-
+      github.event_name != 'push' ||
+      github.ref_type == 'tag' ||
+      contains(github.event.head_commit.message, '[release]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout (dengan history tag)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tentukan tag release
+        id: tag
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            TAG="${INPUT_VERSION}"
+          else
+            LATEST="$(git tag -l 'v26.70-brust.*' --sort=-v:refname | head -n1 || true)"
+            if [ -z "$LATEST" ]; then
+              TAG="v26.70-brust.1"
+            else
+              TAG="v26.70-brust.$((${LATEST##*.} + 1))"
+            fi
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            while git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; do
+              TAG="v26.70-brust.$((${TAG##*.} + 1))"
+            done
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${TAG}"
+
+      - name: Setup Python + dependensi
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependensi Python
+        run: pip install pillow pyelftools androguard
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Node (node --check JS)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Android SDK (build-tools 36 + NDK)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools build-tools;36.0.0 ndk;29.0.14206865"
+
+      - name: Setup Rust (target arm64 + arm32 Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install font Linux untuk splash logo
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core fonts-liberation
+
+      - name: Download apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          if [ ! -f tools/apktool.jar ]; then
+            curl -fsSL -o tools/apktool.jar "https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.11.1.jar"
+          fi
+          java -jar tools/apktool.jar --version
+
+      - name: Siapkan APK sumber (arm64 + armeabi-v7a)
+        shell: bash
+        env:
+          ARM64_URL: ${{ inputs.arm64_apk_url }}
+          V7A_URL: ${{ inputs.armeabi_v7a_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p source .src-tmp
+          # --- arm64 ---
+          if [ -f source/minecraft-26-70.apk ]; then
+            echo "APK arm64 ditemukan di source/"
+          elif [ -n "${ARM64_URL:-}" ]; then
+            echo "Mengunduh APK arm64 dari URL..."
+            curl -fsSL -o source/minecraft-26-70.apk "$ARM64_URL"
+          elif gh release view source-apks >/dev/null 2>&1; then
+            echo "Mengunduh APK dari GitHub Release 'source-apks'..."
+            gh release download source-apks --dir .src-tmp --pattern '*.apk'
+            f="$(find .src-tmp -name '*.apk' ! -iname '*v7a*' ! -iname '*armeabi*' | head -n1)"
+            [ -n "$f" ] && cp "$f" source/minecraft-26-70.apk
+          fi
+          if [ ! -f source/minecraft-26-70.apk ]; then
+            echo "::error::APK arm64 (1.26.70.3) tidak ditemukan. Isi input arm64_apk_url, letakkan di source/, atau buat GitHub Release 'source-apks'."
+            exit 1
+          fi
+          # --- armeabi-v7a ---
+          if [ -f source/minecraft-1.26.70.3-armeabi-v7a.apk ]; then
+            echo "APK armeabi-v7a ditemukan di source/"
+          elif [ -n "${V7A_URL:-}" ]; then
+            echo "Mengunduh APK armeabi-v7a dari URL..."
+            curl -fsSL -o source/minecraft-1.26.70.3-armeabi-v7a.apk "$V7A_URL"
+          elif gh release view source-apks >/dev/null 2>&1; then
+            if ! ls .src-tmp/*.apk >/dev/null 2>&1; then
+              gh release download source-apks --dir .src-tmp --pattern '*.apk'
+            fi
+            f="$(find .src-tmp -name '*.apk' \( -iname '*v7a*' -o -iname '*armeabi*' \) | head -n1)"
+            [ -n "$f" ] && cp "$f" source/minecraft-1.26.70.3-armeabi-v7a.apk
+          fi
+          if [ ! -f source/minecraft-1.26.70.3-armeabi-v7a.apk ]; then
+            echo "::error::APK armeabi-v7a (1.26.70.3) tidak ditemukan. Isi input armeabi_v7a_url, letakkan di source/, atau buat GitHub Release 'source-apks'."
+            exit 1
+          fi
+          echo "BRUST_ARM64_APK=$PWD/source/minecraft-26-70.apk" >> "$GITHUB_ENV"
+          echo "BRUST_V7A_APK=$PWD/source/minecraft-1.26.70.3-armeabi-v7a.apk" >> "$GITHUB_ENV"
+          python3 -c "import zipfile,sys; [zipfile.ZipFile(p) for p in sys.argv[1:]]; print('kedua APK sumber valid (zip)')" source/minecraft-26-70.apk source/minecraft-1.26.70.3-armeabi-v7a.apk
+          ls -lh source/
+
+      - name: Konfigurasi linker Rust untuk NDK Linux runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/29.0.14206865"
+          BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > rust/brust-native/.cargo/config.toml <<EOF
+          [target.aarch64-linux-android]
+          linker = "${BIN}/aarch64-linux-android28-clang"
+
+          [target.armv7-linux-androideabi]
+          linker = "${BIN}/armv7a-linux-androideabi28-clang"
+          EOF
+          cat rust/brust-native/.cargo/config.toml
+
+      - name: Siapkan keystore signing dari secrets
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_BASE64 belum diset (Settings > Secrets and variables > Actions). Lihat docs/GITHUB_RELEASE.md."
+            exit 1
+          fi
+          mkdir -p keystore
+          echo "$KEYSTORE_B64" | base64 -d > keystore/brust.keystore
+          ls -lh keystore/
+
+      - name: Build logo, splash, dan aset main menu
+        run: |
+          python scripts/make_logo.py
+          python scripts/make_splash_logo.py
+          cp patched/splash-coco-arialblack.png patched/splash_screen_logo.png
+          python scripts/make_mainmenu_assets.py
+
+      - name: Build library Rust (arm64-v8a + armeabi-v7a)
+        working-directory: rust/brust-native
+        run: |
+          cargo test
+          cargo build --release --target aarch64-linux-android
+          cargo build --release --target armv7-linux-androideabi
+          ls -lh target/aarch64-linux-android/release/libbrust.so target/armv7-linux-androideabi/release/libbrust.so
+
+      - name: Stage libbrust + patch dex (smali, loadLibrary brust)
+        run: |
+          python scripts/make_libbrust_zip.py
+          python scripts/patch_dex.py
+          python scripts/verify_dex_patch.py
+
+      - name: Patch APK + gabung semua ABI
+        run: |
+          python scripts/patch_apk.py
+          node --check patched/index-patched.js
+          python scripts/verify_unsigned.py
+
+      - name: Zipalign + Sign (apksigner)
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_PASSWORD belum diset."
+            exit 1
+          fi
+          export KPASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          ALIAS="${KEY_ALIAS:-brust}"
+          BT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/36.0.0"
+          "$BT/zipalign" -f 4 output/brust-unsigned.apk output/brust-aligned.apk
+          "$BT/apksigner" sign \
+            --ks keystore/brust.keystore \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KPASS \
+            --ks-key-alias "$ALIAS" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out output/Minecraft-BRust-26.70-Universal.apk \
+            output/brust-aligned.apk
+          "$BT/apksigner" verify --verbose output/Minecraft-BRust-26.70-Universal.apk
+          "$BT/zipalign" -c 4 output/Minecraft-BRust-26.70-Universal.apk
+          "$BT/aapt2" dump badging output/Minecraft-BRust-26.70-Universal.apk | grep -E "package:|native-code"
+
+      - name: Verifikasi APK final
+        run: python scripts/verify_final.py
+
+      - name: Buat checksum + draf release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd output && sha256sum Minecraft-BRust-26.70-Universal.apk > SHA256SUMS.txt && cd ..
+          APK_SHA="$(sha256sum output/Minecraft-BRust-26.70-Universal.apk | awk '{print $1}')"
+          cat > release-notes-body.md <<EOF
+          ## BRust Edition 26.70 — ${TAG}
+
+          Build universal (arm64-v8a + armeabi-v7a dalam satu APK) dari Minecraft Bedrock 1.26.70.3,
+          dengan branding BRust Edition (proyek REA — Reverse Engineering Anything).
+
+          | Item | Nilai |
+          |---|---|
+          | Game | Minecraft Bedrock 1.26.70.3 (Android) |
+          | ABI | arm64-v8a + armeabi-v7a (universal APK) |
+          | Native Rust | libbrust.so (arm64 + arm32), dari source Rust di repo ini |
+          | Commit | ${GITHUB_SHA} |
+          | Workflow run | ${GITHUB_RUN_ID} |
+          | SHA-256 APK | ${APK_SHA} |
+
+          ### Perubahan
+          - Main menu: logo MINECRAFT + Ferris (crab Rust) + "BRust Edition" di bawahnya
+          - Kiri bawah: "© Not affiliated with Mojang"; kanan bawah: "CxW Rust 26.70"
+          - Splash screen Android: "CoCo X Who" (pengganti MOJANG STUDIOS)
+          - Library native Rust (libbrust.so) untuk arm64-v8a dan armeabi-v7a
+
+          > Catatan: modifikasi kosmetik di atas engine asli. Fitur online (Xbox/Realms/Marketplace)
+          > bisa gagal karena signature berbeda dari rilis resmi. Backup world kamu sebelum install.
+          EOF
+          cat release-notes-body.md
+
+      - name: Upload artifact build
+        uses: actions/upload-artifact@v4
+        with:
+          name: BRust-Universal-${{ steps.tag.outputs.tag }}
+          path: |
+            output/Minecraft-BRust-26.70-Universal.apk
+            output/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Buat tag + GitHub Release (otomatis)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: BRust Edition 26.70 (${{ steps.tag.outputs.tag }})
+          body_path: release-notes-body.md
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease || false }}
+          files: |
+            output/Minecraft-BRust-26.70-Universal.apk
+            output/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

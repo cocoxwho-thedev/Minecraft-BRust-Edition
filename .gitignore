@@ -1,0 +1,27 @@
+# APK game sumber (jangan pernah commit - file besar & berlisensi Mojang)
+source/*.apk
+.src-tmp/
+
+# Signing keystore (RAHASIA - jangan commit)
+keystore/
+*.keystore
+
+# Hasil build & artefak generate (dibuat ulang oleh pipeline/CI)
+output/
+patched/
+extracted/
+evidence/
+tools/apktool.jar
+patched/apktool-out/
+patched/apktool-rebuilt.apk
+rust/brust-native/target/
+*.idsig
+release-notes-body.md
+src-tmp/
+
+# Lainnya
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/
